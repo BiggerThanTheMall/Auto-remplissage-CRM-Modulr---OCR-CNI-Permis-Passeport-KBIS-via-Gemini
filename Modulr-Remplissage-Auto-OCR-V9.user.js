@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Remplissage Automatique V10 - OCR Documents
 // @namespace    https://github.com/BiggerThanTheMall/tampermonkey-ltoa
-// @version      10.2.2
+// @version      10.2.3
 // @description  Creation de fiche client automatique - API GEMINI
 // @author       Sheana
 // @match        https://courtage.modulr.fr/fr/scripts/clients/clients_manage.php*
@@ -1047,10 +1047,21 @@ ${FULL_JSON_SCHEMA}`;
             .ai-fab.visible{display:flex}
             .ai-fab:hover{transform:scale(1.1)}
         `;
-        document.head.appendChild(style);
+        style.textContent += `
+            .ai-container.ltoa-ocr{font-family:inherit;max-width:calc(100vw - 24px);box-sizing:border-box;max-height:calc(100vh - 82px);top:68px;right:12px;overflow-y:auto;overscroll-behavior:contain;animation:none;border-radius:var(--mdr-radius-lg,12px);background:var(--mdr-color-surface,#fff);color:var(--mdr-color-text,#131f2e);border:1px solid var(--mdr-color-border,#d2dae0);box-shadow:0 8px 28px #131f2e24;backdrop-filter:none}
+            .ltoa-ocr .ai-title{font-size:18px;background:none;color:inherit;-webkit-text-fill-color:currentColor}
+            .ltoa-ocr :is(.ai-content,.ai-header){padding:16px 18px}
+            .ltoa-ocr .ai-minimize{top:12px;right:12px}
+            .ltoa-ocr :is(.ai-tab,.ai-select,.ai-btn-primary,.ai-btn-file,.ai-btn-secondary){font:inherit;font-size:13px;font-weight:500;min-height:var(--button-height,33px);border-radius:var(--mdr-radius-sm,6px);padding:6px 10px;box-shadow:none;transform:none}
+            .ltoa-ocr :is(.ai-tab.active,.ai-btn-primary,.ai-btn-file),button.ai-fab.ltoa-ocr-fab{background:var(--mdr-color-primary,#688396);color:var(--mdr-color-on-primary,#fff);box-shadow:none}
+            .ltoa-ocr :is(.ai-tab,.ai-btn-primary,.ai-btn-file):hover{filter:brightness(.93)}
+            button.ai-fab.ltoa-ocr-fab{width:42px;height:42px;border-radius:var(--mdr-radius-md,8px)}
+
+    `;
+    document.head.appendChild(style);
 
         const container = document.createElement('div');
-        container.className = 'ai-container';
+        container.className = 'ai-container ltoa-ocr';
         container.innerHTML = `
             <div class="ai-header">
                 <button class="ai-minimize">−</button>
@@ -1101,11 +1112,15 @@ ${FULL_JSON_SCHEMA}`;
                 <p class="ai-model-info">Chargement...</p>
             </div>
         `;
+        container.querySelectorAll('button').forEach(button => button.type='button');
+        container.querySelector('.ai-minimize').setAttribute('aria-label','Réduire le panneau de saisie');
         document.body.prepend(container);
 
         const fab = document.createElement('button');
-        fab.className = 'ai-fab';
-        fab.innerHTML = '✨';
+        fab.className = 'ai-fab ltoa-ocr-fab';
+        fab.type = 'button';
+        fab.setAttribute('aria-label','Rouvrir le panneau de saisie');
+        fab.innerHTML = '<span class="fa fa-file-lines" aria-hidden="true"></span>';
         document.body.appendChild(fab);
 
         // === EVENTS ===
