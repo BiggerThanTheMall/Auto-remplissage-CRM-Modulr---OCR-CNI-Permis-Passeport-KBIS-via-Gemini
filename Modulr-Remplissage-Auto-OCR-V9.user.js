@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Remplissage Automatique V10 - OCR Documents
 // @namespace    https://github.com/BiggerThanTheMall/tampermonkey-ltoa
-// @version      10.2.4
+// @version      10.2.5
 // @description  Creation de fiche client automatique - API GEMINI
 // @author       Sheana
 // @match        https://courtage.modulr.fr/fr/scripts/clients/clients_manage.php*
@@ -28,7 +28,6 @@ const CONFIG = {
             'gemini-3.6-flash',      //  modèle principal
             'gemini-3.5-flash-lite' // Modèle de secours 
         ],
-        DEFAULT_MODEL: 'gemini-3.5-flash-lite',
         // Cache du modèle (12 heures - refresh plus fréquent)
         MODEL_CACHE_DURATION: 12 * 60 * 60 * 1000,
         SUPPORTED_TYPES: {
@@ -58,132 +57,47 @@ const CONFIG = {
     }
 
     // ============================================
-    // GESTION DU MODÈLE - AUTO-UPDATE
-    // ============================================
-    let currentModel = null;
-    let modelReady = false;
-
-    function loadModelFromCache() {
-        const cached = GM_getValue('gemini_model_cache');
-        if (cached) {
-            try {
-                const { model, timestamp } = JSON.parse(cached);
-                if (Date.now() - timestamp < CONFIG.MODEL_CACHE_DURATION) {
-                    currentModel = model;
-                    console.log('[Model] Cache valide:', model);
-                    return true;
-                }
-            } catch (e) {}
-        }
-        currentModel = GM_getValue('gemini_last_working_model') || CONFIG.DEFAULT_MODEL;
-        console.log('[Model] Cache expiré, fallback:', currentModel);
-        return false;
+    // Modèles document et texte. Les autres variantes Flash, notamment TTS, sont exclues.
+    let currentModel = CONFIG.MODEL_PRIORITY[0];
+    function initModel() {
+        let saved;
+        try { saved=JSON.parse(GM_getValue('gemini_model_cache','{}')); } catch {}
+        const age=Date.now()-Number(saved?.timestamp);
+        if(CONFIG.MODEL_PRIORITY.includes(saved?.model)&&age>=0&&age<CONFIG.MODEL_CACHE_DURATION)currentModel=saved.model;
+        else {currentModel=CONFIG.MODEL_PRIORITY[0];GM_deleteValue('gemini_model_cache');}
+        GM_deleteValue('gemini_last_working_model');
+        updateModelDisplay();
     }
 
-    async function detectBestModel(silent = false) {
-        if (!silent) showMessage('🔍 Mise à jour du modèle IA...', 'info', 3000);
-        try {
-            const response = await fetch(
-                `https://generativelanguage.googleapis.com/v1beta/models?key=${API_KEY}`
-            );
-            if (!response.ok) throw new Error(`Erreur API: ${response.status}`);
-            const data = await response.json();
-            const availableModels = data.models || [];
-
-            const flashModels = availableModels.filter(m => {
-                const name = m.name.replace('models/', '');
-                return name.includes('flash') && m.supportedGenerationMethods?.includes('generateContent');
-            });
-
-            for (const priority of CONFIG.MODEL_PRIORITY) {
-                const match = flashModels.find(m => {
-                    const name = m.name.replace('models/', '');
-                    return name.startsWith(priority) || name === priority;
+    async function callGeminiAPI(contents) {
+        const models=[currentModel,...CONFIG.MODEL_PRIORITY.filter(m=>m!==currentModel)];
+        for(const [index,model] of models.entries()){
+            if(!CONFIG.MODEL_PRIORITY.includes(model))throw new Error('Modèle de lecture incompatible');
+            const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),60000);
+            try{
+                const response=await fetch(CONFIG.API_ENDPOINT+model+':generateContent',{
+                    method:'POST',signal:ctl.signal,credentials:'omit',redirect:'error',
+                    headers:{'Content-Type':'application/json','x-goog-api-key':API_KEY.trim()},
+                    body:JSON.stringify({contents,generationConfig:{maxOutputTokens:CONFIG.MAX_TOKENS,temperature:CONFIG.TEMPERATURE,responseMimeType:'application/json'}})
                 });
-                if (match) {
-                    const modelName = match.name.replace('models/', '');
-                    saveModelToCache(modelName);
-                    if (!silent) showMessage(`✅ Modèle: ${modelName}`, 'success');
-                    return modelName;
+                if(!response.ok){
+                    if([404,503].includes(response.status)&&index===0)continue;
+                    throw new Error('Lecture indisponible (HTTP '+response.status+'). Aucun champ modifié.');
                 }
-            }
-
-            if (flashModels.length > 0) {
-                const fallback = flashModels[0].name.replace('models/', '');
-                saveModelToCache(fallback);
-                if (!silent) showMessage(`✅ Modèle: ${fallback}`, 'success');
-                return fallback;
-            }
-            throw new Error('Aucun modèle Flash disponible');
-        } catch (err) {
-            console.error('[Model] Erreur détection:', err);
-            return currentModel;
-        }
-    }
-
-    function saveModelToCache(model) {
-        currentModel = model;
-        GM_setValue('gemini_model_cache', JSON.stringify({ model, timestamp: Date.now() }));
-        GM_setValue('gemini_last_working_model', model);
-        updateModelDisplay();
-    }
-
-    // Auto-init du modèle au démarrage
-    async function initModel() {
-        const cacheValid = loadModelFromCache();
-        modelReady = true;
-        updateModelDisplay();
-        // Refresh en background si cache expiré
-        if (!cacheValid) {
-            await detectBestModel(true);
-        }
-    }
-
-    // ============================================
-    // APPEL API GEMINI
-    // ============================================
-    async function callGeminiAPI(contents, retryCount = 0) {
-        const apiUrl = `${CONFIG.API_ENDPOINT}${currentModel}:generateContent?key=${API_KEY}`;
-        try {
-            const response = await fetch(apiUrl, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    contents,
-                    generationConfig: { maxOutputTokens: CONFIG.MAX_TOKENS, temperature: CONFIG.TEMPERATURE }
-                })
-            });
-
-            if (!response.ok) {
-                const errorBody = await response.text();
-                console.error('[API] Erreur:', response.status, errorBody);
-
-                if (response.status === 429) {
-                    throw new Error('⏳ Trop de requêtes ! Attendez 1 minute.');
-                }
-                // 404 = modèle obsolète → re-détecter
-                if (response.status === 404 && retryCount < 1) {
-                    showMessage('🔄 Modèle obsolète, mise à jour...', 'info', 3000);
-                    GM_deleteValue('gemini_model_cache');
-                    await detectBestModel(true);
-                    return callGeminiAPI(contents, retryCount + 1);
-                }
-                if (response.status === 503 && retryCount < 2) {
-                    await new Promise(r => setTimeout(r, 1000));
-                    return callGeminiAPI(contents, retryCount + 1);
-                }
-                throw new Error(`Erreur ${response.status}`);
-            }
-
-            GM_setValue('gemini_last_working_model', currentModel);
-            return await response.json();
-        } catch (err) {
-            if (err.message.includes('Trop de requêtes') || err.message.includes('429')) throw err;
-            if (retryCount < 2 && !err.message.includes('Erreur')) {
-                await new Promise(r => setTimeout(r, 1000));
-                return callGeminiAPI(contents, retryCount + 1);
-            }
-            throw err;
+                const result=await response.json(),candidate=result?.candidates?.[0];
+                if(result?.promptFeedback?.blockReason||!candidate||candidate.finishReason!=='STOP')throw new Error('Lecture bloquée ou incomplète. Aucun champ modifié.');
+                const parts=candidate.content?.parts;
+                if(!Array.isArray(parts))throw new Error('Aucun texte reçu.');
+                const text=parts.filter(p=>!p.thought&&typeof p.text==='string').map(p=>p.text).join('').trim();
+                const data=parseJsonRobust(text);
+                currentModel=model;
+                GM_setValue('gemini_model_cache',JSON.stringify({model,timestamp:Date.now()}));
+                updateModelDisplay();
+                return data;
+            }catch(err){
+                if(err.name==='AbortError')throw new Error('Délai de lecture dépassé. Aucun champ modifié.');
+                throw err;
+            }finally{clearTimeout(timer);}
         }
     }
 
@@ -203,7 +117,7 @@ const CONFIG = {
                 transition:opacity 0.3s,transform 0.3s;opacity:0;transform:translateY(-30px) scale(0.9);
             `;
         }
-        box.innerHTML = message;
+        box.textContent = message;
         if (type === 'error') {
             box.style.background = 'linear-gradient(135deg, rgba(255,69,58,0.95), rgba(255,69,58,0.9))';
             box.style.color = '#fff';
@@ -388,7 +302,7 @@ const CONFIG = {
     }
 
     function findCountryAddressValue(text) {
-        if (!text) return 'FRANCE';
+        if (!text) return '';
         const lower = text.toLowerCase().trim();
         if (COUNTRY_ADDRESS_MAP[lower]) return COUNTRY_ADDRESS_MAP[lower];
         // Essaie en majuscules directement (déjà au bon format ?)
@@ -400,7 +314,7 @@ const CONFIG = {
                 if (opt.text.toLowerCase() === lower) return opt.value;
             }
         }
-        return 'FRANCE';
+        return '';
     }
 
     function findMaritalStatusValue(text) {
@@ -438,7 +352,7 @@ const CONFIG = {
     function setSelectValue(selector, value) {
         if (!value) return;
         const el = document.querySelector(selector);
-        if (!el) return;
+        if (!el || !Array.from(el.options).some(o=>o.value===String(value))) return;
         el.value = value;
         el.dispatchEvent(new Event('change', { bubbles: true }));
         if (typeof jQuery !== 'undefined') {
@@ -592,7 +506,7 @@ const CONFIG = {
 
             // Pays
             setTimeout(() => {
-                const countryVal = findCountryAddressValue(data.country || 'France');
+                const countryVal = findCountryAddressValue(data.country);
                 setSelectValue('select[name="client[country]"]', countryVal);
             }, 500);
 
@@ -620,7 +534,7 @@ const CONFIG = {
                 if (notesEl) { notesEl.value = data.notes; notesEl.dispatchEvent(new Event('input', { bubbles: true })); }
             }
 
-            showMessage('✅ Formulaire rempli !', 'success');
+            showMessage('Vérifiez les champs préremplis avant d’enregistrer.', 'success');
         }, 800);
     }
 
@@ -628,72 +542,19 @@ const CONFIG = {
     // PARSING JSON ROBUSTE
     // ============================================
     function parseJsonRobust(jsonText) {
-        jsonText = jsonText.replace(/^```json\s*/g, '').replace(/^```\s*/g, '').replace(/\s*```$/g, '');
-        const firstBrace = jsonText.indexOf('{');
-        const lastBrace = jsonText.lastIndexOf('}');
-        if (firstBrace >= 0 && lastBrace >= 0) {
-            jsonText = jsonText.substring(firstBrace, lastBrace + 1);
+        let value;
+        try{value=JSON.parse(jsonText);}catch{throw new Error('Réponse incomplète. Aucun champ modifié.');}
+        if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Format de lecture inattendu.');
+        const allowed=Object.keys(JSON.parse(FULL_JSON_SCHEMA)),out={};
+        for(const k of allowed){
+            const v=value[k];
+            if(v===null||v===undefined||v==='')continue;
+            if(!['number','string'].includes(typeof v))throw new Error('Champ invalide. Aucun champ modifié.');
+            if(String(v).trim())out[k]=String(v).trim();
         }
-        try {
-            return JSON.parse(jsonText);
-        } catch (e) {
-            console.warn('[IA] JSON tronqué, extraction manuelle...');
-            const extract = (key) => (jsonText.match(new RegExp(`"${key}"\\s*:\\s*"([^"]*)"`))||[])[1] || '';
-            return {
-                clientType: extract('clientType') || 'Individual',
-                civility: extract('civility'),
-                firstName: extract('firstName'),
-                lastName: extract('lastName'),
-                additionalName: extract('additionalName'),
-                email: extract('email'),
-                email2: extract('email2'),
-                mobilePhoneNumber: extract('mobilePhoneNumber'),
-                professionalPhoneNumber: extract('professionalPhoneNumber'),
-                homePhone: extract('homePhone'),
-                fax: extract('fax'),
-                streetAddress: extract('streetAddress'),
-                streetAddress2: extract('streetAddress2'),
-                streetAddress3: extract('streetAddress3'),
-                zipCode: extract('zipCode'),
-                city: extract('city'),
-                country: extract('country') || 'France',
-                occupation: extract('occupation'),
-                jobTitle: extract('jobTitle'),
-                organization: extract('organization'),
-                businessName: extract('businessName'),
-                birthDate: extract('birthDate'),
-                birthName: extract('birthName'),
-                birthPostalCode: extract('birthPostalCode'),
-                birthLocation: extract('birthLocation'),
-                birthCountry: extract('birthCountry'),
-                nationality: extract('nationality'),
-                nationality2: extract('nationality2'),
-                maritalStatus: extract('maritalStatus'),
-                siret: extract('siret'),
-                legalForm: extract('legalForm'),
-                apeCode: extract('apeCode'),
-                finessNumber: extract('finessNumber'),
-                shareCapital: extract('shareCapital'),
-                registrationDate: extract('registrationDate'),
-                workforce: extract('workforce'),
-                turnover: extract('turnover'),
-                income: extract('income'),
-                website: extract('website'),
-                facebook: extract('facebook'),
-                twitter: extract('twitter'),
-                iban: extract('iban'),
-                bic: extract('bic'),
-                bankName: extract('bankName'),
-                bankDomiciliation: extract('bankDomiciliation'),
-                bankAccountHolder: extract('bankAccountHolder'),
-                spouseLastName: extract('spouseLastName'),
-                spouseFirstName: extract('spouseFirstName'),
-                spouseEmail: extract('spouseEmail'),
-                spouseMobilePhone: extract('spouseMobilePhone'),
-                spouseBirthDate: extract('spouseBirthDate'),
-                notes: extract('notes')
-            };
-        }
+        if(out.clientType&&!['Individual','Company','TNS'].includes(out.clientType))throw new Error('Type de fiche à vérifier.');
+        if(!Object.keys(out).some(k=>k!=='clientType'))throw new Error('Aucun champ exploitable. Vérifiez le document.');
+        return out;
     }
 
     // ============================================
@@ -716,7 +577,7 @@ const CONFIG = {
   "streetAddress3":"",
   "zipCode":"",
   "city":"",
-  "country":"France",
+  "country":"",
   "occupation":"",
   "jobTitle":"",
   "organization":"",
@@ -887,22 +748,12 @@ ${COMMON_RULES}`
                 ]
             }];
 
-            const result = await callGeminiAPI(contents);
-
-            if (!result.candidates?.[0]?.content?.parts?.[0]?.text) {
-                if (result.promptFeedback?.blockReason) throw new Error(`Contenu bloqué: ${result.promptFeedback.blockReason}`);
-                throw new Error('Réponse vide de Gemini');
-            }
-
-            const data = parseJsonRobust(result.candidates[0].content.parts[0].text);
-            console.log('[OCR] Données extraites:', data);
-
-            if (!data.country) data.country = 'France';
+            const data = await callGeminiAPI(contents);
             fillCrmFields(data);
-            showMessage('✅ Document analysé !', 'success');
+
 
         } catch (err) {
-            console.error('[OCR] Erreur:', err);
+
             showMessage(`❌ ${err.message}`, 'error');
         } finally {
             setButtonsDisabled(false);
@@ -935,24 +786,12 @@ JSON attendu:
 ${FULL_JSON_SCHEMA}`;
 
             const contents = [{ role: "user", parts: [{ text: prompt }] }];
-            const result = await callGeminiAPI(contents);
-
-            if (!result.candidates?.[0]?.content?.parts?.[0]?.text) throw new Error('Réponse vide');
-
-            const data = parseJsonRobust(result.candidates[0].content.parts[0].text);
-            if (!data.country) data.country = 'France';
-
-            // Fallback SIRET: chercher dans le texte brut
-            if (!data.siret) {
-                const siretMatch = text.match(/\b\d{14}\b/);
-                if (siretMatch) data.siret = siretMatch[0];
-            }
-
+            const data = await callGeminiAPI(contents);
             fillCrmFields(data);
-            showMessage('✅ Extraction réussie !', 'success');
+
 
         } catch (err) {
-            console.error('[IA] Erreur:', err);
+
             showMessage(`❌ ${err.message}`, 'error');
         } finally {
             setButtonsDisabled(false);
@@ -1050,10 +889,10 @@ ${FULL_JSON_SCHEMA}`;
             <div class="ai-header">
                 <button class="ai-minimize">−</button>
                 <h2 class="ai-title">Remplissage Auto</h2>
-                <p class="ai-subtitle">IA + OCR · V10.1 · Tous champs + Conjoint</p>
+                <p class="ai-subtitle">IA + OCR · V10.2.5 · Client et conjoint</p>
                 <div class="ai-status">
                     <span class="ai-status-dot"></span>
-                    Connecté
+                    À vérifier avant enregistrement
                 </div>
             </div>
             <div class="ai-content">
