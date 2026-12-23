@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Remplissage Automatique V10 - OCR Documents
 // @namespace    https://github.com/BiggerThanTheMall/tampermonkey-ltoa
-// @version      10.2.3
+// @version      10.2.4
 // @description  Creation de fiche client automatique - API GEMINI
 // @author       Sheana
 // @match        https://courtage.modulr.fr/fr/scripts/clients/clients_manage.php*
@@ -231,36 +231,14 @@ const CONFIG = {
     // NORMALISATION DES DATES → DD/MM/YYYY
     // ============================================
     function normalizeDate(dateStr) {
-        if (!dateStr || dateStr.trim() === '') return '';
-        dateStr = dateStr.trim();
-
-        // Déjà au format DD/MM/YYYY
-        if (/^\d{2}\/\d{2}\/\d{4}$/.test(dateStr)) return dateStr;
-
-        // Format YYYY-MM-DD ou YYYY/MM/DD
-        let m = dateStr.match(/^(\d{4})[-\/](\d{2})[-\/](\d{2})$/);
-        if (m) return `${m[3]}/${m[2]}/${m[1]}`;
-
-        // Format DD-MM-YYYY
-        m = dateStr.match(/^(\d{2})-(\d{2})-(\d{4})$/);
-        if (m) return `${m[1]}/${m[2]}/${m[3]}`;
-
-        // Format DD.MM.YYYY
-        m = dateStr.match(/^(\d{2})\.(\d{2})\.(\d{4})$/);
-        if (m) return `${m[1]}/${m[2]}/${m[3]}`;
-
-        // Format MM/DD/YYYY (si jour > 12, on sait que c'est DD/MM)
-        m = dateStr.match(/^(\d{1,2})[-\/](\d{1,2})[-\/](\d{4})$/);
-        if (m) {
-            const a = parseInt(m[1]), b = parseInt(m[2]), y = m[3];
-            // Si premier > 12, c'est forcément le jour
-            if (a > 12) return `${String(a).padStart(2,'0')}/${String(b).padStart(2,'0')}/${y}`;
-            // Sinon on suppose DD/MM/YYYY (convention française)
-            return `${String(a).padStart(2,'0')}/${String(b).padStart(2,'0')}/${y}`;
-        }
-
-        // Retourner tel quel en remplaçant les tirets par des slashes
-        return dateStr.replace(/-/g, '/');
+        const s=String(dateStr||'').trim();
+        const iso=s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+        const fr=s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);
+        if(!iso && !fr)return '';
+        const [year,month,day]=(iso?[iso[1],iso[2],iso[3]]:[fr[3],fr[2],fr[1]]).map(Number);
+        const dt=new Date(year,month-1,day);
+        if(dt.getFullYear()!==year || dt.getMonth()!==month-1 || dt.getDate()!==day)return '';
+        return String(day).padStart(2,'0')+'/'+String(month).padStart(2,'0')+'/'+year;
     }
 
     // ============================================
@@ -481,7 +459,11 @@ const CONFIG = {
     }
 
     function fillCrmFields(data) {
-        console.log('[CRM] Remplissage complet:', data);
+        const invalidDate=['birthDate','registrationDate','spouseBirthDate'].some(k=>data[k]&&!normalizeDate(data[k]));
+        if(invalidDate){showMessage('Une date lue est invalide. Vérifiez le document avant de compléter la fiche.', 'error');return;}
+        if(data.siret && !/^\d{14}$/.test(String(data.siret).replace(/\s/g,''))){
+            showMessage('SIRET incomplet. Vérifiez les 14 chiffres avant de compléter la fiche.', 'error');return;
+        }
 
         // ── TYPE CLIENT ──
         if (data.clientType) {
@@ -520,12 +502,14 @@ const CONFIG = {
 
                 // SIRET
                 if (data.siret) {
+                    const siret=String(data.siret).replace(/\s/g,'');
                     setTimeout(() => {
-                        setInputValue('input[name="client[registration_number]"]', data.siret);
+                        setInputValue('input[name="client[registration_number]"]', siret);
                         // Clic auto sur le bouton SIRET
                         setTimeout(() => {
                             const siretBtn = document.querySelector('span.fa.fa-sync-alt[data-callback="Modulr.Client.Form.ImportCompanyInformation"]');
-                            if (siretBtn && !siretBtn.classList.contains('disabled')) {
+                            const actual=document.querySelector('input[name="client[registration_number]"]')?.value?.replace(/\s/g,'');
+                            if (actual===siret && siretBtn && !siretBtn.classList.contains('disabled')) {
                                 showMessage('🔄 Récupération SIRET...', 'info');
                                 siretBtn.click();
                             }
